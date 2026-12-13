@@ -191,6 +191,84 @@ impl SlottedPage {
 
         Ok(self.block.as_bytes()[start..end].to_vec())
     }
+
+    pub fn delete_tuple(&mut self, slot_index: u16) -> Result<(), PageError> {
+        self.validate()?;
+
+        let index = slot_index.checked_sub(1).ok_or(PageError::InvalidSlot)? as usize;
+
+        let mut slot = self.read_slot(index)?;
+
+        if slot.is_unused() {
+            return Err(PageError::SlotAlreadyDeleted);
+        }
+
+        slot.length = 0;
+
+        self.write_slot(index, slot);
+
+        Ok(())
+    }
+
+    pub fn compact(&mut self) -> Result<(), PageError> {
+        self.validate()?;
+
+        let mut slots = Vec::new();
+
+        // get the slots which are being used
+        for slot_index in 0..self.slot_count() {
+            let slot = self.read_slot(slot_index)?;
+
+            if slot.is_unused() {
+                continue;
+            }
+
+            let slot_id = u16::try_from(slot_index + 1).map_err(|_| PageError::InvalidSlot)?;
+
+            let tuple = self.get_tuple(slot_id)?;
+
+            slots.push((slot_index, tuple));
+        }
+
+        let mut new_block = self.block.clone();
+        let mut new_upper = BLOCK_SIZE;
+
+        for (slot_index, tuple) in slots {
+            let tuple_len = tuple.len();
+
+            new_upper = new_upper
+                .checked_sub(tuple_len)
+                .ok_or(PageError::InvalidPageLayout)?;
+
+            let new_offset = u16::try_from(new_upper).map_err(|_| PageError::InvalidPageLayout)?;
+
+            new_block.as_bytes_mut()[new_upper..new_upper + tuple_len].copy_from_slice(&tuple);
+
+            let new_slot = SlotEntry {
+                offset: new_offset,
+                length: u16::try_from(tuple_len).map_err(|_| PageError::TupleTooLarge)?,
+            };
+
+            let slot_offset = PAGE_HEADER_SIZE + slot_index * SLOT_SIZE;
+
+            new_block.as_bytes_mut()[slot_offset..slot_offset + SLOT_SIZE]
+                .copy_from_slice(&new_slot.encode());
+        }
+
+        new_block.as_bytes_mut()[UPPER_OFFSET..UPPER_OFFSET + 2].copy_from_slice(
+            &u16::try_from(new_upper)
+                .map_err(|_| PageError::InvalidPageLayout)?
+                .to_le_bytes(),
+        );
+
+        let rebuilt_page = SlottedPage { block: new_block };
+
+        rebuilt_page.validate()?;
+
+        self.block = rebuilt_page.block;
+
+        Ok(())
+    }
 }
 
 impl Default for SlottedPage {
@@ -339,5 +417,266 @@ mod tests {
         page.block.as_bytes_mut()[24] = 0xFF;
 
         assert!(page.validate().is_err());
+    }
+
+    #[test]
+    fn delete_existing_tuple() {
+        let mut page = SlottedPage::new();
+
+        let slot = page.insert_tuple(b"hello").unwrap();
+
+        assert!(page.delete_tuple(slot).is_ok());
+    }
+
+    #[test]
+    fn deleted_tuple_cannot_be_retrieved() {
+        let mut page = SlottedPage::new();
+
+        let slot = page.insert_tuple(b"hello").unwrap();
+
+        page.delete_tuple(slot).unwrap();
+
+        assert_eq!(page.get_tuple(slot), Err(PageError::InvalidSlot));
+    }
+
+    #[test]
+    fn deleting_tuple_preserves_other_tuples() {
+        let mut page = SlottedPage::new();
+
+        let first = page.insert_tuple(b"first").unwrap();
+        let second = page.insert_tuple(b"second").unwrap();
+        let third = page.insert_tuple(b"third").unwrap();
+
+        page.delete_tuple(second).unwrap();
+
+        assert_eq!(page.get_tuple(first).unwrap(), b"first");
+        assert_eq!(page.get_tuple(third).unwrap(), b"third");
+    }
+
+    #[test]
+    fn deletion_preserves_slot_count() {
+        let mut page = SlottedPage::new();
+
+        let first = page.insert_tuple(b"first").unwrap();
+        page.insert_tuple(b"second").unwrap();
+
+        page.delete_tuple(first).unwrap();
+
+        assert_eq!(page.slot_count(), 2);
+    }
+
+    #[test]
+    fn deletion_does_not_change_free_space() {
+        let mut page = SlottedPage::new();
+
+        let slot = page.insert_tuple(b"hello").unwrap();
+
+        let before = page.free_space().unwrap();
+
+        page.delete_tuple(slot).unwrap();
+
+        let after = page.free_space().unwrap();
+
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn reject_deletion_of_nonexistent_slot() {
+        let mut page = SlottedPage::new();
+
+        assert_eq!(page.delete_tuple(1), Err(PageError::InvalidSlot));
+    }
+
+    #[test]
+    fn reject_deletion_of_slot_zero() {
+        let mut page = SlottedPage::new();
+
+        assert_eq!(page.delete_tuple(0), Err(PageError::InvalidSlot));
+    }
+
+    #[test]
+    fn reject_double_deletion() {
+        let mut page = SlottedPage::new();
+
+        let slot = page.insert_tuple(b"hello").unwrap();
+
+        page.delete_tuple(slot).unwrap();
+
+        assert_eq!(page.delete_tuple(slot), Err(PageError::SlotAlreadyDeleted));
+    }
+
+    #[test]
+    fn page_remains_valid_after_deletion() {
+        let mut page = SlottedPage::new();
+
+        let first = page.insert_tuple(b"first").unwrap();
+        let second = page.insert_tuple(b"second").unwrap();
+
+        page.delete_tuple(first).unwrap();
+        page.delete_tuple(second).unwrap();
+
+        assert!(page.validate().is_ok());
+    }
+
+    #[test]
+    fn compact_without_deleted_tuples_preserves_data() {
+        let mut page = SlottedPage::new();
+
+        let slot_a = page.insert_tuple(b"tuple A").unwrap();
+        let slot_b = page.insert_tuple(b"tuple B").unwrap();
+        let slot_c = page.insert_tuple(b"tuple C").unwrap();
+
+        let free_before = page.free_space().unwrap();
+
+        page.compact().unwrap();
+
+        assert_eq!(page.get_tuple(slot_a).unwrap(), b"tuple A");
+        assert_eq!(page.get_tuple(slot_b).unwrap(), b"tuple B");
+        assert_eq!(page.get_tuple(slot_c).unwrap(), b"tuple C");
+
+        assert_eq!(page.free_space().unwrap(), free_before);
+        assert!(page.validate().is_ok());
+    }
+
+    #[test]
+    fn compact_after_deleting_one_tuple_reclaims_space() {
+        let mut page = SlottedPage::new();
+
+        let slot_a = page.insert_tuple(b"tuple A").unwrap();
+        let slot_b = page.insert_tuple(b"tuple B").unwrap();
+        let slot_c = page.insert_tuple(b"tuple C").unwrap();
+
+        page.delete_tuple(slot_b).unwrap();
+
+        let free_before = page.free_space().unwrap();
+
+        page.compact().unwrap();
+
+        let free_after = page.free_space().unwrap();
+
+        assert_eq!(page.get_tuple(slot_a).unwrap(), b"tuple A");
+        assert_eq!(page.get_tuple(slot_c).unwrap(), b"tuple C");
+
+        assert_eq!(free_after, free_before + b"tuple B".len());
+
+        assert!(page.validate().is_ok());
+    }
+
+    #[test]
+    fn compact_after_deleting_multiple_tuples_reclaims_space() {
+        let mut page = SlottedPage::new();
+
+        let slot_a = page.insert_tuple(b"tuple A").unwrap();
+        let slot_b = page.insert_tuple(b"tuple B").unwrap();
+        let slot_c = page.insert_tuple(b"tuple C").unwrap();
+        let slot_d = page.insert_tuple(b"tuple D").unwrap();
+
+        page.delete_tuple(slot_b).unwrap();
+        page.delete_tuple(slot_d).unwrap();
+
+        let free_before = page.free_space().unwrap();
+
+        page.compact().unwrap();
+
+        let free_after = page.free_space().unwrap();
+
+        assert_eq!(page.get_tuple(slot_a).unwrap(), b"tuple A");
+        assert_eq!(page.get_tuple(slot_c).unwrap(), b"tuple C");
+
+        assert_eq!(
+            free_after,
+            free_before + b"tuple B".len() + b"tuple D".len()
+        );
+
+        assert!(page.validate().is_ok());
+    }
+
+    #[test]
+    fn compact_preserves_original_slot_ids() {
+        let mut page = SlottedPage::new();
+
+        let slot_a = page.insert_tuple(b"A").unwrap();
+        let slot_b = page.insert_tuple(b"B").unwrap();
+        let slot_c = page.insert_tuple(b"C").unwrap();
+
+        page.delete_tuple(slot_b).unwrap();
+
+        page.compact().unwrap();
+
+        assert_eq!(slot_a, 1);
+        assert_eq!(slot_b, 2);
+        assert_eq!(slot_c, 3);
+
+        assert_eq!(page.get_tuple(1).unwrap(), b"A");
+        assert_eq!(page.get_tuple(3).unwrap(), b"C");
+    }
+
+    #[test]
+    fn compact_keeps_deleted_slots_unused() {
+        let mut page = SlottedPage::new();
+
+        let slot_a = page.insert_tuple(b"A").unwrap();
+        let slot_b = page.insert_tuple(b"B").unwrap();
+        let slot_c = page.insert_tuple(b"C").unwrap();
+
+        page.delete_tuple(slot_b).unwrap();
+
+        page.compact().unwrap();
+
+        assert_eq!(page.get_tuple(slot_b), Err(PageError::InvalidSlot));
+
+        assert_eq!(page.get_tuple(slot_a).unwrap(), b"A");
+        assert_eq!(page.get_tuple(slot_c).unwrap(), b"C");
+    }
+
+    #[test]
+    fn compact_twice_preserves_page_contents() {
+        let mut page = SlottedPage::new();
+
+        let slot_a = page.insert_tuple(b"tuple A").unwrap();
+        let slot_b = page.insert_tuple(b"tuple B").unwrap();
+        let slot_c = page.insert_tuple(b"tuple C").unwrap();
+
+        page.delete_tuple(slot_b).unwrap();
+
+        page.compact().unwrap();
+
+        let free_after_first = page.free_space().unwrap();
+        let tuple_a_after_first = page.get_tuple(slot_a).unwrap();
+        let tuple_c_after_first = page.get_tuple(slot_c).unwrap();
+
+        page.compact().unwrap();
+
+        assert_eq!(page.free_space().unwrap(), free_after_first);
+        assert_eq!(page.get_tuple(slot_a).unwrap(), tuple_a_after_first);
+        assert_eq!(page.get_tuple(slot_c).unwrap(), tuple_c_after_first);
+
+        assert!(page.validate().is_ok());
+    }
+
+    #[test]
+    fn compact_page_with_all_tuples_deleted() {
+        let mut page = SlottedPage::new();
+
+        let slot_a = page.insert_tuple(b"tuple A").unwrap();
+        let slot_b = page.insert_tuple(b"tuple B").unwrap();
+
+        page.delete_tuple(slot_a).unwrap();
+        page.delete_tuple(slot_b).unwrap();
+
+        let free_before = page.free_space().unwrap();
+
+        page.compact().unwrap();
+
+        assert_eq!(
+            page.free_space().unwrap(),
+            free_before + b"tuple A".len() + b"tuple B".len()
+        );
+
+        assert_eq!(page.get_tuple(slot_a), Err(PageError::InvalidSlot));
+
+        assert_eq!(page.get_tuple(slot_b), Err(PageError::InvalidSlot));
+
+        assert!(page.validate().is_ok());
     }
 }
