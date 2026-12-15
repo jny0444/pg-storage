@@ -1,4 +1,4 @@
-pub const BLOCK_SIZE: usize = 8 * 1024; // 8 bytes
+pub const BLOCK_SIZE: usize = 8 * 1024; // 8192 = 8 bytes
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockId(pub u32);
@@ -38,45 +38,5 @@ impl Block {
 impl Default for Block {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_new_block_is_zeroed() {
-        let block = Block::new();
-
-        assert!(block.as_bytes().iter().all(|&b| b == 0));
-    }
-
-    #[test]
-    fn block_has_exact_size() {
-        let block = Block::new();
-
-        assert_eq!(block.as_bytes().len(), BLOCK_SIZE);
-    }
-
-    #[test]
-    fn block_round_trip() {
-        let mut original = Block::new();
-
-        original.as_bytes_mut()[100] = 42;
-        original.as_bytes_mut()[8191] = 99;
-
-        let restored = Block::from_bytes(original.as_bytes()).unwrap();
-
-        assert_eq!(original, restored);
-    }
-
-    #[test]
-    fn reject_invalid_block_size() {
-        let bytes = [0u8; 100];
-
-        let result = Block::from_bytes(&bytes);
-
-        assert_eq!(result.unwrap_err(), "invalid block size".to_string());
     }
 }

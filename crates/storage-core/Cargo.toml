@@ -5,3 +5,19 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+
+[[test]]
+name = "block"
+path = "test/block.rs"
+
+[[test]]
+name = "page"
+path = "test/page.rs"
+
+[[test]]
+name = "slotted_page"
+path = "test/slotted_page.rs"
+
+[[test]]
+name = "pg_compat"
+path = "test/pg_compat.rs"
