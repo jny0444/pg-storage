@@ -37,6 +37,7 @@ impl Snapshot {
 pub struct TransactionManager {
     next_xid: u32,
     active: HashSet<u32>,
+    // commit logs
     clog: HashMap<u32, TxStatus>,
 }
 
